@@ -1,1 +1,3 @@
-# stdlib only - no dependencies
+# psycopg 3 (binary) - Postgres driver for the Neon-backed session queue.
+# Everything else is stdlib.
+psycopg[binary]>=3.2

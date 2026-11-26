@@ -12,5 +12,8 @@ X-Bridge-Secret), `/oauth/install`, `/oauth/callback`, `/webhook`.
 
 Env: LINEAR_CLIENT_ID, LINEAR_CLIENT_SECRET, LINEAR_WEBHOOK_SECRET,
 BRIDGE_SECRET, LINEAR_ACCESS_TOKEN (auto-saved after install when
-RENDER_API_KEY + RENDER_SERVICE_ID are present), PUBLIC_BASE_URL.
+RENDER_API_KEY + RENDER_SERVICE_ID are present), PUBLIC_BASE_URL,
+DATABASE_URL (Neon Postgres, pooled — backs the session queue so pending
+sessions survive restarts; optional, the bridge falls back to an in-memory
+queue without it).
 No secrets in this repo.

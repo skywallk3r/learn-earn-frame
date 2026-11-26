@@ -5,10 +5,20 @@ acknowledges each session with a `thought` activity, and queues the session.
 The actual replies are written by Muse (Luke's personal agent, running
 outside Linear), which polls /queue, does the work, and posts the reply back
 through /respond, which emits it as an agent activity using the app token.
-No third-party LLM is called by this service. Stdlib only.
+No third-party LLM is called by this service.
+
+The session queue is backed by Neon Postgres when DATABASE_URL is set
+(psycopg 3, pooled connection string): queued sessions survive restarts.
+Without DATABASE_URL — or if the database is unreachable — it falls back
+to the in-memory queue, so the bridge never breaks because of the DB.
 """
 import hashlib, hmac, json, os, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import psycopg
+except ImportError:  # psycopg missing -> in-memory queue only
+    psycopg = None
 
 PORT = int(os.environ.get("PORT", "10000"))
 BASE = os.environ.get("PUBLIC_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
@@ -16,9 +26,67 @@ CLIENT_ID = os.environ.get("LINEAR_CLIENT_ID", "")
 CLIENT_SECRET = os.environ.get("LINEAR_CLIENT_SECRET", "")
 WEBHOOK_SECRET = os.environ.get("LINEAR_WEBHOOK_SECRET", "")
 BRIDGE_SECRET = os.environ.get("BRIDGE_SECRET", "")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 STATE = {"access_token": os.environ.get("LINEAR_ACCESS_TOKEN", ""), "oauth_state": ""}
 QUEUE = {}  # session_id -> {session_id, action, prompt, received_at, status}
 LOCK = threading.Lock()
+DB_OK = False  # set True by db_init() when Postgres is reachable
+
+def db_init():
+    """Create the queue table if needed and reload pending sessions."""
+    global DB_OK
+    if not (DATABASE_URL and psycopg):
+        print("db: DATABASE_URL unset or psycopg missing; in-memory queue only")
+        return
+    try:
+        with psycopg.connect(DATABASE_URL, connect_timeout=15) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_sessions ("
+                "session_id TEXT PRIMARY KEY, action TEXT, prompt TEXT, "
+                "received_at DOUBLE PRECISION, status TEXT NOT NULL DEFAULT 'pending')"
+            )
+            rows = conn.execute(
+                "SELECT session_id, action, prompt, received_at, status "
+                "FROM agent_sessions WHERE status = 'pending'"
+            ).fetchall()
+        with LOCK:
+            for session_id, action, prompt, received_at, status in rows:
+                QUEUE[session_id] = {"session_id": session_id, "action": action,
+                                      "prompt": prompt, "received_at": received_at,
+                                      "status": status}
+        DB_OK = True
+        print(f"db: connected, {len(rows)} pending session(s) restored")
+    except Exception as e:
+        print(f"db: init failed, in-memory queue only: {e}")
+
+def db_save(item):
+    if not DB_OK:
+        return
+    try:
+        with psycopg.connect(DATABASE_URL, connect_timeout=15) as conn:
+            conn.execute(
+                "INSERT INTO agent_sessions (session_id, action, prompt, received_at, status) "
+                "VALUES (%s, %s, %s, %s, %s) "
+                "ON CONFLICT (session_id) DO UPDATE SET action = EXCLUDED.action, "
+                "prompt = EXCLUDED.prompt, received_at = EXCLUDED.received_at, "
+                "status = EXCLUDED.status",
+                (item["session_id"], item["action"], item["prompt"],
+                 item["received_at"], item["status"]),
+            )
+    except Exception as e:
+        print(f"db: save failed (queued in memory anyway): {e}")
+
+def db_mark_done(session_id):
+    if not DB_OK:
+        return
+    try:
+        with psycopg.connect(DATABASE_URL, connect_timeout=15) as conn:
+            conn.execute(
+                "UPDATE agent_sessions SET status = 'done' WHERE session_id = %s",
+                (session_id,),
+            )
+    except Exception as e:
+        print(f"db: mark-done failed: {e}")
 
 THOUGHT = ("Got it — I'm Muse, Luke's agent. This one's in my queue and I'll "
            "reply here once I've worked it. (I'm bridged, not instant — "
@@ -71,9 +139,11 @@ def ack_and_queue(payload):
     if payload.get("action") == "prompted":
         body = ((payload.get("agentActivity") or {}).get("body") or "").strip()
         prompt = (prompt + f"\n\n<new-message>{body}</new-message>").strip()
+    item = {"session_id": session_id, "action": payload.get("action"),
+            "prompt": prompt, "received_at": time.time(), "status": "pending"}
     with LOCK:
-        QUEUE[session_id] = {"session_id": session_id, "action": payload.get("action"),
-                             "prompt": prompt, "received_at": time.time(), "status": "pending"}
+        QUEUE[session_id] = item
+    db_save(item)
     try:
         emit(session_id, {"type": "thought", "body": THOUGHT})
     except Exception as e:
@@ -91,7 +161,8 @@ class H(BaseHTTPRequestHandler):
         if self.path in ("/", "/health"):
             with LOCK: pending = sum(1 for q in QUEUE.values() if q["status"] == "pending")
             self.send_json(200, {"ok": True, "service": "muse-linear-agent", "mode": "bridged",
-                                 "installed": bool(STATE["access_token"]), "pending": pending})
+                                 "installed": bool(STATE["access_token"]), "pending": pending,
+                                 "db": DB_OK})
         elif self.path.startswith("/queue"):
             if not self.bridge_ok(): return self.send_json(401, {"error": "bad bridge secret"})
             with LOCK: items = [q for q in QUEUE.values() if q["status"] == "pending"]
@@ -151,6 +222,7 @@ class H(BaseHTTPRequestHandler):
                 emit(session_id, {"type": kind, "body": body})
                 with LOCK:
                     if session_id in QUEUE: QUEUE[session_id]["status"] = "done"
+                db_mark_done(session_id)
                 self.send_json(200, {"ok": True})
             except Exception as e:
                 self.send_json(502, {"error": str(e)})
@@ -158,4 +230,5 @@ class H(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "not found"})
 
 if __name__ == "__main__":
+    db_init()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
