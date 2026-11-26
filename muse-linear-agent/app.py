@@ -163,6 +163,10 @@ class H(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "service": "muse-linear-agent", "mode": "bridged",
                                  "installed": bool(STATE["access_token"]), "pending": pending,
                                  "db": DB_OK})
+        elif self.path.startswith("/live"):
+            url = os.environ.get("REALTIME_DASHBOARD_URL", "")
+            if not url: return self.send_json(404, {"error": "live dashboard not configured"})
+            self.send_response(302); self.send_header("Location", url); self.end_headers()
         elif self.path.startswith("/queue"):
             if not self.bridge_ok(): return self.send_json(401, {"error": "bad bridge secret"})
             with LOCK: items = [q for q in QUEUE.values() if q["status"] == "pending"]
