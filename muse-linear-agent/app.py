@@ -197,7 +197,14 @@ class H(BaseHTTPRequestHandler):
                     self.send_json(200, {"ok": True, "message": "Muse agent installed. You can close this tab and delegate an issue to Muse in Linear."})
                 else:
                     self.send_json(502, {"error": "no access_token in response", "detail": tok})
+            except urllib.error.HTTPError as e:
+                # Surface Linear's error body (error/error_description) — str(e)
+                # alone hid the real reason behind a bare "HTTP Error 400".
+                detail = e.read().decode("utf-8", "replace")[:500]
+                print(f"oauth token exchange failed: {e.code} {detail}", flush=True)
+                self.send_json(502, {"error": f"Linear token exchange HTTP {e.code}", "detail": detail})
             except Exception as e:
+                print(f"oauth callback failed: {e}", flush=True)
                 self.send_json(502, {"error": str(e)})
         else:
             self.send_json(404, {"error": "not found"})
